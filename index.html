@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SyncFoto</title>
+<style>
+  body{margin:0;padding:16px;font-family:system-ui,sans-serif;background:#111;color:#eee;text-align:center}
+  button,input{font-size:18px;padding:14px;border-radius:10px;border:0;width:100%;box-sizing:border-box;margin:6px 0}
+  button{background:#2f6fed;color:#fff}
+  button:disabled{opacity:.4}
+  input{text-align:center;text-transform:uppercase}
+  video{width:100%;max-height:55vh;background:#000;border-radius:10px}
+  #code{font-size:44px;letter-spacing:8px;font-weight:bold}
+  ul{list-style:none;padding:0}
+  li{background:#222;padding:10px;margin:6px 0;border-radius:8px}
+  a{color:#8ab4ff}
+  [hidden]{display:none}
+</style>
+</head>
+<body>
+<h2>SyncFoto</h2>
+
+<section id="home">
+  <button id="beControl">Sou o CONTROLE</button>
+  <p>ou</p>
+  <input id="joinCode" maxlength="6" placeholder="Código" autocomplete="off">
+  <button id="beCamera">Sou uma CÂMERA</button>
+</section>
+
+<section id="control" hidden>
+  <p>Digite este código nas câmeras:</p>
+  <div id="code">......</div>
+  <button id="shoot" disabled>📸 Disparar todas</button>
+  <ul id="cams"></ul>
+</section>
+
+<section id="camera" hidden>
+  <video id="video" autoplay playsinline muted></video>
+  <button id="flip">Trocar câmera</button>
+  <ul id="photos"></ul>
+</section>
+
+<p id="status"></p>
+
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const PREFIX = 'syncfoto-';
+const DELAY = 2000; // antecedência do disparo, em ms
+const now = () => performance.timeOrigin + performance.now();
+const say = text => $('status').textContent = text;
+const show = id => ['home','control','camera'].forEach(s => $(s).hidden = s !== id);
+
+async function keepAwake() {
+  try { await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && $('home').hidden) keepAwake();
+});
+
+function libOk() {
+  if (window.Peer) return true;
+  say('Não foi possível carregar a conexão. Verifique a internet e recarregue.');
+  return false;
+}
+
+/* ---------- CONTROLE ---------- */
+const cams = new Map();
+let camCount = 0;
+
+function renderCams() {
+  $('cams').replaceChildren(...[...cams.values()].map(c => {
+    const li = document.createElement('li');
+    li.textContent = `Câmera ${c.n}: ${c.info}`;
+    return li;
+  }));
+  $('shoot').disabled = ![...cams.values()].some(c => c.ready);
+}
+
+$('beControl').onclick = () => {
+  if (!libOk()) return;
+  show('control'); keepAwake();
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const code = [...crypto.getRandomValues(new Uint8Array(6))].map(v => chars[v % chars.length]).join('');
+  const peer = new Peer(PREFIX + code);
+  say('Conectando...');
+  peer.on('open', () => { $('code').textContent = code; say('Aguardando câmeras.'); });
+  peer.on('error', e => say('Erro: ' + e.type + '. Recarregue a página.'));
+  peer.on('connection', conn => {
+    const cam = { conn, n: ++camCount, info: 'sincronizando...', ready: false };
+    conn.on('open', () => { cams.set(conn.peer, cam); renderCams(); });
+    conn.on('data', msg => {
+      const received = now();
+      if (msg.type === 'ping') conn.send({ type: 'pong', sent: msg.sent, time: received });
+      if (msg.type === 'ready') { cam.ready = true; cam.info = `pronta (ida e volta ${Math.round(msg.rtt)} ms)`; }
+      if (msg.type === 'done') cam.info = `foto salva (atraso ${Math.round(msg.late)} ms)`;
+      if (msg.type === 'fail') cam.info = 'falhou: ' + msg.reason;
+      renderCams();
+    });
+    conn.on('close', () => { cams.delete(conn.peer); renderCams(); });
+  });
+
+  $('shoot').onclick = () => {
+    const at = now() + DELAY;
+    cams.forEach(c => {
+      if (!c.ready) return;
+      c.info = 'disparando...';
+      c.conn.send({ type: 'shoot', at });
+    });
+    renderCams();
+  };
+};
+
+/* ---------- CÂMERA ---------- */
+let stream, facing = 'environment', offset = 0, bestRtt = Infinity, photoCount = 0;
+
+async function startVideo() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: facing, width: { ideal: 4096 }, height: { ideal: 2160 } },
+    audio: false
+  });
+  $('video').srcObject = stream;
+}
+
+$('flip').onclick = async () => {
+  facing = facing === 'environment' ? 'user' : 'environment';
+  try { await startVideo(); } catch (e) { say('Não foi possível trocar a câmera.'); }
+};
+
+$('beCamera').onclick = async () => {
+  if (!libOk()) return;
+  const code = $('joinCode').value.trim().toUpperCase();
+  if (code.length !== 6) return say('Digite o código de 6 caracteres.');
+  try { await startVideo(); }
+  catch (e) { return say('Sem acesso à câmera. Use um endereço HTTPS e permita o acesso.'); }
+  show('camera'); keepAwake();
+  say('Conectando ao controle...');
+
+  const peer = new Peer();
+  peer.on('error', e => say('Erro: ' + e.type + '. Confira o código e recarregue.'));
+  peer.on('open', () => {
+    const conn = peer.connect(PREFIX + code, { reliable: true });
+    let pings = 0;
+    const ping = () => conn.send({ type: 'ping', sent: now() });
+    conn.on('open', ping);
+    conn.on('data', msg => {
+      if (msg.type === 'pong') {
+        const t = now(), rtt = t - msg.sent;
+        // usa a medição mais rápida para estimar o relógio do controle
+        if (rtt < bestRtt) { bestRtt = rtt; offset = msg.time - (msg.sent + rtt / 2); }
+        if (++pings < 15) setTimeout(ping, 100);
+        else { conn.send({ type: 'ready', rtt: bestRtt }); say('Pronta. Aguardando disparo.'); }
+      }
+      if (msg.type === 'shoot') schedule(conn, msg.at - offset);
+    });
+    conn.on('close', () => say('Controle desconectado. Recarregue a página.'));
+  });
+};
+
+function schedule(conn, target) {
+  say('Preparando...');
+  setTimeout(() => {
+    const wait = () => now() < target ? requestAnimationFrame(wait) : capture(conn, now() - target);
+    wait();
+  }, Math.max(0, target - now() - 100));
+}
+
+function capture(conn, late) {
+  const v = $('video');
+  const fail = reason => { conn.send({ type: 'fail', reason }); say('Falha: ' + reason); };
+  if (!v.videoWidth) return fail('câmera sem imagem');
+  const canvas = document.createElement('canvas');
+  canvas.width = v.videoWidth; canvas.height = v.videoHeight;
+  canvas.getContext('2d').drawImage(v, 0, 0);
+  canvas.toBlob(blob => {
+    if (!blob) return fail('não gerou a foto');
+    const name = `syncfoto-${Date.now()}-${++photoCount}.jpg`;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    a.textContent = `⬇ Baixar foto ${photoCount} (${canvas.width}×${canvas.height})`;
+    const li = document.createElement('li');
+    li.append(a);
+    $('photos').prepend(li);
+    conn.send({ type: 'done', late });
+    say('Foto capturada. Toque no link para salvar.');
+  }, 'image/jpeg', 0.95);
+}
+</script>
+</body>
+</html>
